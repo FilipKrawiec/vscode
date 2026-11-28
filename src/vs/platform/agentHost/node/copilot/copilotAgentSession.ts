@@ -1057,6 +1057,26 @@ function getEffectiveMcpServerEnablement(enabled: boolean | undefined, status: S
 	return status !== undefined ? status !== 'disabled' && status !== 'not_configured' : enabled ?? true;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return isObject(value);
+}
+
+function isBrokenCopilotConnectorError(error: string): boolean {
+	const start = error.indexOf('{');
+	const end = error.lastIndexOf('}');
+	if (start === -1 || end < start || !error.includes('"com.github/copilot-connector-errors"')) {
+		return false;
+	}
+	try {
+		const parsed: unknown = JSON.parse(error.slice(start, end + 1));
+		const details = isRecord(parsed) ? parsed['com.github/copilot-connector-errors'] : undefined;
+		return isRecord(details)
+			&& details.reason === 'connection_broken' && details.action === 'reconnect' && details.retryable === false;
+	} catch {
+		return false;
+	}
+}
+
 class DirectUsageAccumulator {
 	private readonly _tokenTotalsByModel = new Map<string, Mutable<ITurnTokenTotal>>();
 	private _copilotNanoAiu: number | undefined;
@@ -2323,6 +2343,8 @@ export class CopilotAgentSession extends Disposable {
 	private readonly _lastMcpAuthRequirements = new Map<string, ILastMcpAuthRequirement>();
 	/** Latest SDK status per server, used to notice a server leaving `connected`. */
 	private readonly _mcpSdkStatus = new Map<string, SdkMcpServerStatus>();
+	/** Structured failures observed before or after Connector ownership is published. */
+	private readonly _mcpConnectorReconnectErrors = new Map<string, string>();
 	/** Servers whose current connection has loaded tools, from lifecycle events or inventory `toolsLoaded`. */
 	private readonly _mcpToolsLoaded = new Set<string>();
 	/** Invalidates inventory snapshots when lifecycle events or authentication challenges arrive. */
@@ -5095,7 +5117,10 @@ export class CopilotAgentSession extends Disposable {
 		}
 		const serverName = proxy.server.serverName;
 		const enabled = this._mcpConfiguredEnablement.get(serverName) ?? this._mcpCustomizations.enabledForServer(serverName);
-		return enabled !== false
+		const status = this._mcpSdkStatus.get(serverName);
+		const reconnecting = this._isCopilotConnectorServer(serverName) && this._mcpConnectorReconnectErrors.has(serverName)
+			&& (status === 'failed' || status === 'not_configured' || status === 'pending');
+		return (enabled !== false || reconnecting)
 			&& this._getDesiredMcpServerEnablementByName([serverName]).get(serverName) !== false
 			&& !availableTools?.some(tool => tool.mcpServerName === serverName);
 	}
@@ -6805,9 +6830,23 @@ export class CopilotAgentSession extends Disposable {
 		this._copilotConnectorAuthorizationRequired = connectorServers.authorizationRequired;
 		// Republish servers that stopped being Connector-owned too, so their Connector metadata is removed.
 		for (const serverName of new Set([...previous, ...connectorServers.servers.keys()])) {
-			const state = this._mcpCustomizations.stateForServer(serverName);
+			let state = this._mcpCustomizations.stateForServer(serverName);
+			const status = this._mcpSdkStatus.get(serverName);
+			const error = this._mcpConnectorReconnectErrors.get(serverName);
+			if (error && (status === 'failed' || status === 'not_configured')
+				&& (!state || state.kind === McpServerStatus.Error || state.kind === McpServerStatus.Stopped)
+				&& (state || this._isCopilotConnectorServer(serverName))) {
+				state = this._translateSdkMcpStatus(serverName, status, error, this._hasPendingMcpAuthentication(serverName));
+			} else if (error && status === 'pending' && !state && this._isCopilotConnectorServer(serverName)) {
+				state = this._translateSdkMcpStatus(serverName, status, undefined, this._hasPendingMcpAuthentication(serverName));
+			}
 			if (state) {
 				this._mcpCustomizations.applyOne({ name: serverName, displayName: this._copilotConnectorServers.get(serverName)?.displayName, state });
+			}
+		}
+		for (const serverName of previous) {
+			if (!this._copilotConnectorServers.has(serverName)) {
+				this._mcpConnectorReconnectErrors.delete(serverName);
 			}
 		}
 		if (this._mcpToolRoutingEnabled && this._clientToolConfiguration?.toolSearchActive) {
@@ -9025,6 +9064,10 @@ export class CopilotAgentSession extends Disposable {
 				throw new CancellationError();
 			}
 			const state = this._mcpCustomizations.stateForServer(serverName);
+			const reconnectMessage = this._copilotConnectorReconnectMessage(serverName);
+			if (reconnectMessage && (!state || state.kind === McpServerStatus.Error || state.kind === McpServerStatus.Stopped)) {
+				throw new Error(reconnectMessage);
+			}
 			if (state?.kind === McpServerStatus.AuthRequired) {
 				this._mcpLifecycleVersion++;
 				this._mcpCustomizations.applyOne({ name: serverName, state }, true);
@@ -9296,6 +9339,7 @@ export class CopilotAgentSession extends Disposable {
 		try {
 			this._recordRuntimeMutation('mcpDisable');
 			await this._wrapper.session.rpc.mcp.disable(await this._mcpServerIdentity(serverName));
+			this._mcpConnectorReconnectErrors.delete(serverName);
 			this._hostMcpServerEnablement.set(serverName, false);
 		} catch (error) {
 			if (this._expectedMcpEnablementChanges.get(serverName) === false) {
@@ -9316,6 +9360,7 @@ export class CopilotAgentSession extends Disposable {
 			this._cancelPendingMcpAuthRequestsForServer(serverName);
 			this._recordRuntimeMutation('userRequested');
 			await this._wrapper.session.rpc.mcp.stopServer(await this._mcpServerIdentity(serverName));
+			this._mcpConnectorReconnectErrors.delete(serverName);
 			this._mcpLifecycleVersion++;
 			this._mcpCustomizations.applyOne({ name: serverName, state: { kind: McpServerStatus.Stopped } });
 		}));
@@ -13692,7 +13737,7 @@ export class CopilotAgentSession extends Disposable {
 				this._mcpAwaitingOAuthReconnect.delete(e.data.serverName);
 			}
 			this._observeMcpRestart(e.data.serverName, e.data.status);
-			this._noteMcpSdkStatus(e.data.serverName, e.data.status);
+			this._noteMcpSdkStatus(e.data.serverName, e.data.status, e.data.error, true);
 			const requirement = this._lastMcpAuthRequirements.get(e.data.serverName);
 			if (requirement && e.data.status !== 'pending') {
 				this._lastMcpAuthRequirements.set(e.data.serverName, { ...requirement, acceptsTokenCompletion: false });
@@ -13797,7 +13842,7 @@ export class CopilotAgentSession extends Disposable {
 			})), 'inventory');
 			for (const server of result.servers) {
 				const status = server.live?.status ?? 'stopped';
-				this._noteMcpSdkStatus(server.name, status);
+				this._noteMcpSdkStatus(server.name, status, server.live?.error);
 				// The bundled SDK types predate inventory `toolsLoaded`; older runtimes use connected as ready.
 				const toolsLoaded = (server.live as { readonly toolsLoaded?: boolean } | undefined)?.toolsLoaded;
 				if (toolsLoaded === true || (toolsLoaded === undefined && status === 'connected')) {
@@ -13988,10 +14033,19 @@ export class CopilotAgentSession extends Disposable {
 		return { ...server, source, enabled, configuration, configurationError, sourceUri, tools };
 	}
 
-	private _noteMcpSdkStatus(serverName: string, status: SdkMcpServerStatus): void {
+	private _noteMcpSdkStatus(serverName: string, status: SdkMcpServerStatus, error?: string, statusEvent = false): void {
 		if (this._mcpSdkStatus.get(serverName) === 'connected' && status !== 'connected') {
 			this._mcpToolsLoaded.delete(serverName);
 			this._mcpRoutingConnectionCalls.delete(serverName);
+		}
+		if (status === 'failed' && (error !== undefined || statusEvent || this._mcpSdkStatus.get(serverName) !== 'failed')) {
+			if (error !== undefined && isBrokenCopilotConnectorError(error)) {
+				this._mcpConnectorReconnectErrors.set(serverName, error);
+			} else {
+				this._mcpConnectorReconnectErrors.delete(serverName);
+			}
+		} else if (status === 'connected' || status === 'disabled') {
+			this._mcpConnectorReconnectErrors.delete(serverName);
 		}
 		this._mcpSdkStatus.set(serverName, status);
 	}
@@ -14030,6 +14084,16 @@ export class CopilotAgentSession extends Disposable {
 		}
 		this._mcpInventoryProvenance = new Map(servers.map(server => [server.name, { source: server.source, sourcePlugin: server.sourcePlugin, url: server.url }]));
 		const sdkServers = servers.map(server => this._toSdkMcpServer(server));
+		for (const [serverName, connector] of this._copilotConnectorServers) {
+			const status = this._mcpSdkStatus.get(serverName);
+			if (!serverNames.has(serverName) && this._mcpConnectorReconnectErrors.has(serverName) && (status === 'failed' || status === 'not_configured' || status === 'pending')) {
+				sdkServers.push({
+					name: serverName,
+					displayName: connector.displayName,
+					state: this._translateSdkMcpStatus(serverName, status, undefined, this._hasPendingMcpAuthentication(serverName)),
+				});
+			}
+		}
 		this._mcpCustomizations.applyAll(sdkServers);
 		for (const server of servers) {
 			if (server.enabled === undefined) {
@@ -14221,7 +14285,7 @@ export class CopilotAgentSession extends Disposable {
 					kind: McpServerStatus.Error,
 					error: {
 						errorType: 'mcp-server-failed',
-						message: error ?? 'MCP server failed to start',
+						message: this._copilotConnectorReconnectMessage(name) ?? error ?? 'MCP server failed to start',
 					},
 				};
 			case 'pending': {
@@ -14239,13 +14303,27 @@ export class CopilotAgentSession extends Disposable {
 				const auth = this._lastMcpAuthRequirements.get(name)?.auth ?? this._copilotConnectorAuthRequirement(name);
 				return auth ? { kind: McpServerStatus.AuthRequired, ...auth } : { kind: McpServerStatus.Starting };
 			}
+			case 'not_configured': {
+				this._lastMcpAuthRequirements.delete(name);
+				const message = this._copilotConnectorReconnectMessage(name);
+				return message
+					? { kind: McpServerStatus.Error, error: { errorType: 'mcp-server-failed', message } }
+					: { kind: McpServerStatus.Stopped };
+			}
 			case 'disabled':
-			case 'not_configured':
 				this._lastMcpAuthRequirements.delete(name);
 				return { kind: McpServerStatus.Stopped };
 			default:
 				return { kind: McpServerStatus.Stopped };
 		}
+	}
+
+	private _copilotConnectorReconnectMessage(serverName: string): string | undefined {
+		const connector = this._copilotConnectorServers.get(serverName);
+		const status = this._mcpSdkStatus.get(serverName);
+		return connector && this._mcpConnectorReconnectErrors.has(serverName) && (status === 'failed' || status === 'not_configured')
+			? localize('copilot.connectorReconnect', "Disconnect and reconnect {0} using the Copilot account for this session to reauthorize it. In VS Code, manage connected connectors under Chat: Open Customizations > MCP Servers or browse Copilot Connectors.", connector.displayName)
+			: undefined;
 	}
 
 	/**
