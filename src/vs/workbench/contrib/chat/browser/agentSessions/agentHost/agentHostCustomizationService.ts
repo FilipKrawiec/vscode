@@ -14,7 +14,7 @@ import { cancelOnDispose, CancellationToken } from '../../../../../../base/commo
 import { Emitter, Event } from '../../../../../../base/common/event.js';
 import { getErrorMessage, isCancellationError } from '../../../../../../base/common/errors.js';
 import { StringSHA1 } from '../../../../../../base/common/hash.js';
-import { Disposable, DisposableResourceMap, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../../../base/common/lifecycle.js';
+import { Disposable, DisposableMap, DisposableResourceMap, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../../../base/common/lifecycle.js';
 import { ResourceSet } from '../../../../../../base/common/map.js';
 import { AgentHostMcpServers, AgentHostMcpServersConfigKey, IPermissionsValue } from '../../../../../../platform/agentHost/common/agentHostSchema.js';
 import { readMcpServerLogsChannelTemplate } from '../../../../../../platform/agentHost/common/otlp/mcpServerLogsChannel.js';
@@ -29,7 +29,7 @@ import { IAgentHostResourceUriMapper } from '../../../../../../platform/agentHos
 import { hasReadableCustomizationContent } from '../../../../../../platform/agentHost/common/agentHostCustomizationUri.js';
 import { AMBIENT_AGENT_HOST_AUTHORITY, IAgentHostConnectionsService, IAgentHostSessionResolution } from '../../../../../../platform/agentHost/common/agentHostConnectionsService.js';
 import { getEffectiveAgents } from '../../../../../../platform/agentHost/common/customAgents.js';
-import { readMcpServerConnectorName, readMcpServerControllingSetting, readMcpServerDisplayName, readMcpServerSource, readMcpServerSourcePlugin } from '../../../../../../platform/agentHost/common/meta/mcpCustomizationMeta.js';
+import { copilotConnectorReconnectRequiredErrorType, readMcpServerConnectorName, readMcpServerControllingSetting, readMcpServerDisplayName, readMcpServerSource, readMcpServerSourcePlugin } from '../../../../../../platform/agentHost/common/meta/mcpCustomizationMeta.js';
 import { readAgentToolFullReferenceName } from '../../../../../../platform/agentHost/common/meta/agentToolDefinitionMeta.js';
 import { getCustomizationDisabledReason, isCustomizationEnabled, withCustomizationEnablement } from '../../../../../../platform/agentHost/common/customizationEnablement.js';
 import { type IAgentSubscription } from '../../../../../../platform/agentHost/common/state/agentSubscription.js';
@@ -43,6 +43,7 @@ import { IMcpServerConfiguration } from '../../../../../../platform/mcp/common/m
 import { IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
 import { canLog, ILogger, ILoggerService, ILogService, log, LogLevel } from '../../../../../../platform/log/common/log.js';
 import { INotificationService, Severity } from '../../../../../../platform/notification/common/notification.js';
+import { NotificationActionTelemetryId, NotificationTelemetryId } from '../../../../../../platform/notification/common/notificationTelemetry.js';
 import { CopilotConnectorsError, ICopilotConnectorsService } from '../../aiCustomization/copilotConnectorsService.js';
 import { AuthenticationSession } from '../../../../../services/authentication/common/authentication.js';
 import { localize } from '../../../../../../nls.js';
@@ -261,6 +262,67 @@ interface IMcpAutoAuthenticationAttempt {
 	rejected: boolean;
 }
 
+const COPILOT_CONNECTOR_RECONNECT_VERIFICATION_TIMEOUT_MS = 60_000;
+/** A Connector that breaks again within this time after an automatic reconnect is left to the user. */
+const COPILOT_CONNECTOR_RECONNECT_COOLDOWN_MS = 5 * 60_000;
+
+const enum CopilotConnectorReconnectPhase {
+	/** Repairing the connection without prompting. */
+	Reconnecting,
+	/** Waiting for the Connector's servers to restart and become ready. */
+	Verifying,
+	/** The user was asked to reconnect. */
+	Failed,
+	Succeeded,
+}
+
+class CopilotConnectorReconnectAttempt extends Disposable {
+	private _phase = CopilotConnectorReconnectPhase.Reconnecting;
+	private _phaseTime = Date.now();
+	private readonly _verificationTimeout = this._register(new MutableDisposable());
+	/** Whether a Connector server restarted while verifying. */
+	restarted = false;
+
+	constructor(readonly label: string, readonly sessions = new ResourceSet()) {
+		super();
+	}
+
+	get phase(): CopilotConnectorReconnectPhase {
+		return this._phase;
+	}
+
+	get phaseTime(): number {
+		return this._phaseTime;
+	}
+
+	get isInProgress(): boolean {
+		return this._phase === CopilotConnectorReconnectPhase.Reconnecting || this._phase === CopilotConnectorReconnectPhase.Verifying;
+	}
+
+	verify(timeout: IDisposable): void {
+		this._setPhase(CopilotConnectorReconnectPhase.Verifying);
+		this._verificationTimeout.value = timeout;
+	}
+
+	fail(): void {
+		this._setPhase(CopilotConnectorReconnectPhase.Failed);
+	}
+
+	succeed(): void {
+		this._setPhase(CopilotConnectorReconnectPhase.Succeeded);
+	}
+
+	private _setPhase(phase: CopilotConnectorReconnectPhase): void {
+		this._phase = phase;
+		this._phaseTime = Date.now();
+		this._verificationTimeout.clear();
+	}
+}
+
+function isCopilotConnectorReconnectRequired(state: McpServerState): boolean {
+	return state.kind === McpServerStatus.Error && state.error.errorType === copilotConnectorReconnectRequiredErrorType;
+}
+
 export abstract class AbstractAgentHostCustomizationService extends Disposable implements IAgentHostCustomizationService {
 	declare readonly _serviceBrand: undefined;
 
@@ -273,6 +335,10 @@ export abstract class AbstractAgentHostCustomizationService extends Disposable i
 	/** Sessions with advertised diagnostic logs or a revealed per-server Output channel. */
 	private readonly _mcpDiagnosticSessions = new ResourceSet();
 	private readonly _mcpAutoAuthentication = new Map<string, IMcpAutoAuthenticationAttempt>();
+	/** Automatic repairs of broken Copilot Connector connections, by Connector name, shared by all sessions. */
+	private readonly _copilotConnectorReconnects = this._register(new DisposableMap<string, CopilotConnectorReconnectAttempt>());
+	/** Bounds how long an automatic Connector reconnect waits for the Connector's servers to become ready. */
+	protected _copilotConnectorReconnectVerificationTimeoutMs = COPILOT_CONNECTOR_RECONNECT_VERIFICATION_TIMEOUT_MS;
 	private _copilotConnectorAuthorizationInstance: AgentHostCopilotConnectorAuthorization | undefined;
 	private readonly _mcpAuthenticationVerifications = this._register(new DisposableStore());
 	/** Bounds how long Sign In waits for a server to leave the authentication-required state. */
@@ -374,7 +440,7 @@ export abstract class AbstractAgentHostCustomizationService extends Disposable i
 					disabledReason: getCustomizationDisabledReason(server, plugin),
 					...(waitingForSessionStart ? { waitingForSessionStart: true } : {}),
 					status: server.state.kind,
-					authenticating: this._isAutoAuthenticatingMcpServer(sessionResource, target, server),
+					authenticating: this._isAutoAuthenticatingMcpServer(sessionResource, target, server) || this._isReconnectingCopilotConnector(sessionResource, server),
 					state: server.state,
 					sourceUri: source.scheme === 'mcp-top-level' || !hasReadableCustomizationContent(source) ? undefined : target.resourceUris.fromAgentHost(source),
 					sourceRange: source.scheme === 'mcp-top-level' || !hasReadableCustomizationContent(source) ? undefined : server.range,
@@ -421,6 +487,124 @@ export abstract class AbstractAgentHostCustomizationService extends Disposable i
 			});
 		}
 		return !entry.rejected && entry.tokenForwarded !== false;
+	}
+
+	/**
+	 * Repairs a Connector connection that the Connector service reported as broken, without prompting, the first
+	 * time one of its servers reports it. Only when that does not bring the servers back does the user get a
+	 * notification that offers an explicit reconnect, which may open the browser.
+	 */
+	private _isReconnectingCopilotConnector(sessionResource: URI, server: McpServerCustomization): boolean {
+		const connectorName = readMcpServerConnectorName(server);
+		if (connectorName === undefined) {
+			return false;
+		}
+		const state = server.state;
+		const reconnectRequired = isCopilotConnectorReconnectRequired(state);
+		let attempt = this._copilotConnectorReconnects.get(connectorName);
+		if (attempt) {
+			this._updateCopilotConnectorReconnect(connectorName, attempt, state);
+			attempt = this._copilotConnectorReconnects.get(connectorName);
+		} else if (reconnectRequired) {
+			const label = getMcpServerDisplayLabel({ name: server.name, displayName: readMcpServerDisplayName(server) });
+			attempt = this._startCopilotConnectorReconnect(connectorName, label, new ResourceSet());
+		}
+		attempt?.sessions.add(sessionResource);
+		return reconnectRequired && attempt !== undefined && attempt.isInProgress;
+	}
+
+	/**
+	 * Observes every state change of the sessions that saw a reconnect attempt, so that a transient restart is not
+	 * missed when nobody reads the servers in between.
+	 */
+	private _reconcileCopilotConnectorReconnects(): void {
+		for (const [connectorName, attempt] of [...this._copilotConnectorReconnects]) {
+			for (const sessionResource of [...attempt.sessions]) {
+				const target = this._resolveTarget(sessionResource);
+				if (!target) {
+					attempt.sessions.delete(sessionResource);
+					continue;
+				}
+				for (const { server } of flattenMcpServerCustomizations(target.customizations)) {
+					if (this._copilotConnectorReconnects.get(connectorName) !== attempt) {
+						break;
+					}
+					if (readMcpServerConnectorName(server) === connectorName) {
+						this._updateCopilotConnectorReconnect(connectorName, attempt, server.state);
+					}
+				}
+			}
+		}
+	}
+
+	private _updateCopilotConnectorReconnect(connectorName: string, attempt: CopilotConnectorReconnectAttempt, state: McpServerState): void {
+		switch (state.kind) {
+			case McpServerStatus.Ready:
+				if (attempt.phase !== CopilotConnectorReconnectPhase.Succeeded) {
+					this._logService.info(`[AgentHost] Copilot Connector '${connectorName}' is connected again`);
+					attempt.succeed();
+				}
+				return;
+			case McpServerStatus.Starting:
+				if (attempt.phase === CopilotConnectorReconnectPhase.Verifying) {
+					attempt.restarted = true;
+				}
+				return;
+			default:
+				if (!isCopilotConnectorReconnectRequired(state)) {
+					return;
+				}
+				if (attempt.phase === CopilotConnectorReconnectPhase.Verifying && attempt.restarted) {
+					this._failCopilotConnectorReconnect(connectorName, attempt, 'the connection is still broken after the restart');
+				} else if (attempt.phase === CopilotConnectorReconnectPhase.Succeeded) {
+					if (Date.now() - attempt.phaseTime < COPILOT_CONNECTOR_RECONNECT_COOLDOWN_MS) {
+						// The silent repair did not last, so repeating it would only loop.
+						this._failCopilotConnectorReconnect(connectorName, attempt, 'the connection broke again shortly after reconnecting');
+					} else {
+						const { label, sessions } = attempt;
+						this._copilotConnectorReconnects.deleteAndDispose(connectorName);
+						this._startCopilotConnectorReconnect(connectorName, label, sessions);
+					}
+				}
+		}
+	}
+
+	private _startCopilotConnectorReconnect(connectorName: string, label: string, sessions: ResourceSet): CopilotConnectorReconnectAttempt {
+		const attempt = new CopilotConnectorReconnectAttempt(label, sessions);
+		this._copilotConnectorReconnects.set(connectorName, attempt);
+		this._logService.info(`[AgentHost] Copilot Connector '${connectorName}' reported a broken connection; reconnecting`);
+		this._copilotConnectorAuthorization.reconnect(connectorName, false).then(reconnected => {
+			if (this._store.isDisposed || this._copilotConnectorReconnects.get(connectorName) !== attempt || attempt.phase !== CopilotConnectorReconnectPhase.Reconnecting) {
+				return;
+			}
+			if (reconnected) {
+				this._verifyCopilotConnectorReconnect(connectorName, attempt);
+			} else {
+				this._failCopilotConnectorReconnect(connectorName, attempt, 'it needs the user to reconnect');
+			}
+			this._fireCustomizationsChanged();
+		});
+		return attempt;
+	}
+
+	private _verifyCopilotConnectorReconnect(connectorName: string, attempt: CopilotConnectorReconnectAttempt): void {
+		attempt.verify(disposableTimeout(() => {
+			if (attempt.phase === CopilotConnectorReconnectPhase.Verifying) {
+				this._failCopilotConnectorReconnect(connectorName, attempt, 'its servers did not become ready in time');
+				this._fireCustomizationsChanged();
+			}
+		}, this._copilotConnectorReconnectVerificationTimeoutMs));
+	}
+
+	private _failCopilotConnectorReconnect(connectorName: string, attempt: CopilotConnectorReconnectAttempt, reason: string): void {
+		this._logService.info(`[AgentHost] Could not reconnect Copilot Connector '${connectorName}' automatically: ${reason}`);
+		attempt.fail();
+		this._copilotConnectorAuthorization.notifyReconnectRequired(attempt.label, connectorName, () => {
+			if (this._copilotConnectorReconnects.get(connectorName) === attempt) {
+				attempt.restarted = false;
+				this._verifyCopilotConnectorReconnect(connectorName, attempt);
+			}
+		});
 	}
 
 	private _reconcileMcpAutoAuthenticationAttempts(): void {
@@ -842,6 +1026,7 @@ export abstract class AbstractAgentHostCustomizationService extends Disposable i
 
 	protected _fireCustomizationsChanged(): void {
 		this._reconcileMcpAutoAuthenticationAttempts();
+		this._reconcileCopilotConnectorReconnects();
 		this._onDidChangeCustomizations.fire();
 	}
 
@@ -941,6 +1126,46 @@ class AgentHostCopilotConnectorAuthorization {
 			severity: Severity.Warning,
 			message: localize('agentHost.mcpConnectorStillUnauthorized', "{0} still cannot access Copilot connectors. Authorize Copilot connectors with the same GitHub account that you use for GitHub Copilot, then sign in again.", label),
 		});
+	}
+
+	/** Resolves whether the connection was re-established; failures are logged rather than thrown. */
+	async reconnect(connectorName: string, interactive: boolean): Promise<boolean> {
+		try {
+			return await this._copilotConnectorsService.reconnect(connectorName, interactive, CancellationToken.None);
+		} catch (error) {
+			if (isCancellationError(error)) {
+				this._logService.info(`[AgentHost] Reconnecting Copilot Connector '${connectorName}' was cancelled`);
+			} else {
+				this._logService.warn(`[AgentHost] Failed to reconnect Copilot Connector '${connectorName}'`, error);
+				if (interactive) {
+					this._notificationService.notify({
+						severity: Severity.Error,
+						message: error instanceof CopilotConnectorsError
+							? error.message
+							: localize('agentHost.mcpConnectorReconnectFailed', "Could not reconnect {0}: {1}", connectorName, getErrorMessage(error)),
+					});
+				}
+			}
+			return false;
+		}
+	}
+
+	/** Asks the user to reconnect a Connector whose connection could not be repaired automatically. */
+	notifyReconnectRequired(label: string, connectorName: string, onDidReconnect: () => void): void {
+		this._notificationService.prompt(
+			Severity.Warning,
+			localize('agentHost.mcpConnectorReconnectRequired', "{0} lost its connection and could not reconnect automatically. Reconnect it to use its tools again.", label),
+			[{
+				label: localize('agentHost.mcpConnectorReconnect', "Reconnect"),
+				telemetryId: NotificationActionTelemetryId.Reconnect,
+				run: async () => {
+					if (await this.reconnect(connectorName, true)) {
+						onDidReconnect();
+					}
+				},
+			}],
+			{ telemetry: NotificationTelemetryId.CopilotConnectorReconnect },
+		);
 	}
 }
 

@@ -48,6 +48,8 @@ const maxMcpServersPerConnector = 64;
 const refreshInterval = 60_000;
 const connectionPollInterval = 2_000;
 const connectionTimeout = 5 * 60_000;
+/** A silent reconnect needs no consent, so it settles quickly or is left to the user. */
+const silentReconnectTimeout = 30_000;
 const maxConnectCatalogResets = 3;
 const requestTimeout = 30_000;
 /** Scopes of the Copilot credential forwarded to the Agent Host; Connectors are only available on GitHub.com. */
@@ -103,9 +105,12 @@ type CopilotConnectorsCatalogSnapshotClassification = {
 	connectedMcpServerCount: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; isMeasurement: true; comment: 'Number of MCP servers advertised by connected connectors.' };
 };
 
+type CopilotConnectorConnectionAction = 'connect' | 'disconnect' | 'reconnect';
+type CopilotConnectorConnectionActionOutcome = 'success' | 'error' | 'cancelled' | 'userActionRequired';
+
 type CopilotConnectorConnectionActionEvent = {
-	action: 'connect' | 'disconnect';
-	outcome: 'success' | 'error' | 'cancelled';
+	action: CopilotConnectorConnectionAction;
+	outcome: CopilotConnectorConnectionActionOutcome;
 	connectionStatusBefore: CopilotConnectorConnectionStatus | 'not_loaded';
 	connectionStatusAfter: CopilotConnectorConnectionStatus | 'not_loaded';
 	durationMs: number;
@@ -115,9 +120,9 @@ type CopilotConnectorConnectionActionEvent = {
 
 type CopilotConnectorConnectionActionClassification = {
 	owner: 'pwang347';
-	comment: 'Tracks explicit Copilot connector connection actions and outcomes for rollout and comparison with MCP server installation and usage.';
-	action: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the user attempted to connect or disconnect a connector.' };
-	outcome: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the connection action succeeded, failed, or was cancelled.' };
+	comment: 'Tracks Copilot connector connection actions and outcomes for rollout and comparison with MCP server installation and usage.';
+	action: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Whether the user connected or disconnected a connector, or VS Code silently reconnected a broken connection.' };
+	outcome: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; comment: 'Whether the connection action succeeded, failed, was cancelled, or needs the user to act.' };
 	connectionStatusBefore: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Last known connector connection status before the action.' };
 	connectionStatusAfter: { classification: 'SystemMetaData'; purpose: 'FeatureInsight'; comment: 'Last known connector connection status after the action.' };
 	durationMs: { classification: 'SystemMetaData'; purpose: 'PerformanceAndHealth'; isMeasurement: true; comment: 'Duration of the connection action in milliseconds, including authorization and polling.' };
@@ -217,6 +222,13 @@ export interface ICopilotConnectorsService {
 	checkConnection(token: CancellationToken): Promise<void>;
 	connect(name: string, token: CancellationToken): Promise<void>;
 	disconnect(name: string, token: CancellationToken): Promise<void>;
+	/**
+	 * Re-establishes a connection that the Connector service reported as broken, then restarts the Connector's
+	 * servers in live Agent Host sessions. Without `interactive`, it refreshes the connection with the existing
+	 * Connector authorization, never prompts or opens a browser, and resolves `false` when the user must act.
+	 * With `interactive`, it disconnects and connects again, which can prompt and open the consent page.
+	 */
+	reconnect(name: string, interactive: boolean, token: CancellationToken): Promise<boolean>;
 }
 
 export class CopilotConnectorsService extends Disposable implements ICopilotConnectorsService {
@@ -569,12 +581,48 @@ export class CopilotConnectorsService extends Disposable implements ICopilotConn
 		});
 	}
 
-	private async trackConnectionAction(action: 'connect' | 'disconnect', name: string, operation: () => Promise<void>): Promise<void> {
+	async reconnect(name: string, interactive: boolean, token: CancellationToken): Promise<boolean> {
+		if (interactive) {
+			const connectors = await this.refresh(token);
+			if (connectors.some(connector => connector.name === name && connector.connectionStatus === 'connected')) {
+				await this.disconnect(name, token);
+			}
+			await this.connect(name, token);
+			return true;
+		}
+		return this.trackConnectionAction('reconnect', name, async () => {
+			const operation = await this.createOperation(token);
+			try {
+				const authentication = await this.getAuthentication(operation.token, true);
+				if (!authentication?.sessions.some(session => hasConnectorScope(session, false))) {
+					return false;
+				}
+				const initialStatus = this._connectors.find(connector => connector.name === name)?.connectionStatus;
+				const document = await this.withClient(
+					authentication,
+					operation.token,
+					(client, cancellationToken, deadline) => client.connectors.connect(name, cancellationToken, { caller: 'copilotConnectors.reconnect', deadline })
+				);
+				if (parseHttpsUri(document.consent_link)) {
+					// Consent needs the user; only an explicit reconnect may open the browser.
+					return false;
+				}
+				await this.pollConnection(name, { initialStatus, deadline: Date.now() + silentReconnectTimeout, observedPending: false }, operation.token);
+				await this.refreshAgentHostConnectorSessions(name);
+				return true;
+			} finally {
+				operation.dispose();
+			}
+		}, reconnected => reconnected ? 'success' : 'userActionRequired');
+	}
+
+	private async trackConnectionAction<T>(action: CopilotConnectorConnectionAction, name: string, operation: () => Promise<T>, getOutcome?: (result: T) => CopilotConnectorConnectionActionOutcome): Promise<T> {
 		const startTime = Date.now();
 		const connectionStatusBefore = this.getConnectionStatus(name);
 		try {
-			await operation();
-			this.reportConnectionAction(action, name, 'success', connectionStatusBefore, Date.now() - startTime);
+			const result = await operation();
+			this.reportConnectionAction(action, name, getOutcome?.(result) ?? 'success', connectionStatusBefore, Date.now() - startTime);
+			return result;
 		} catch (error) {
 			this.reportConnectionAction(action, name, isCancellationError(error) ? 'cancelled' : 'error', connectionStatusBefore, Date.now() - startTime, error);
 			throw error;
@@ -582,9 +630,9 @@ export class CopilotConnectorsService extends Disposable implements ICopilotConn
 	}
 
 	private reportConnectionAction(
-		action: 'connect' | 'disconnect',
+		action: CopilotConnectorConnectionAction,
 		name: string,
-		outcome: 'success' | 'error' | 'cancelled',
+		outcome: CopilotConnectorConnectionActionOutcome,
 		connectionStatusBefore: CopilotConnectorConnectionStatus | 'not_loaded',
 		durationMs: number,
 		error?: unknown,

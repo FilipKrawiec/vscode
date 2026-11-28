@@ -25,10 +25,10 @@ import { IAgentConnection } from '../../../../../../platform/agentHost/common/ag
 import { type AgentProvider, type IAgentPluginInstallation } from '../../../../../../platform/agentHost/common/agent.js';
 import { readRuntimePluginEnablement, withRuntimePluginEnablement } from '../../../../../../platform/agentHost/common/meta/pluginEnablementMeta.js';
 import { IAgentHostMcpOAuthMetadataService } from '../../../../../../platform/agentHost/common/agentHostMcpOAuthMetadataService.js';
-import { withMcpServerConnectorNameMeta, withMcpServerControllingSettingMeta, withMcpServerDisplayNameMeta, withMcpServerSourceMeta, withMcpServerSourcePluginMeta } from '../../../../../../platform/agentHost/common/meta/mcpCustomizationMeta.js';
+import { copilotConnectorReconnectRequiredErrorType, withMcpServerConnectorNameMeta, withMcpServerControllingSettingMeta, withMcpServerDisplayNameMeta, withMcpServerSourceMeta, withMcpServerSourcePluginMeta } from '../../../../../../platform/agentHost/common/meta/mcpCustomizationMeta.js';
 import { IAgentSubscription } from '../../../../../../platform/agentHost/common/state/agentSubscription.js';
 import { ActionType, type ActionEnvelope } from '../../../../../../platform/agentHost/common/state/sessionActions.js';
-import { CustomizationEnablementKind, CustomizationLoadStatus, CustomizationType, McpAuthRequiredReason, McpServerCustomization, McpServerStatus, type Customization, type CustomizationEnablement, type PluginCustomization } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
+import { CustomizationEnablementKind, CustomizationLoadStatus, CustomizationType, McpAuthRequiredReason, McpServerCustomization, McpServerStatus, type Customization, type CustomizationEnablement, type McpServerState, type PluginCustomization } from '../../../../../../platform/agentHost/common/state/protocol/state.js';
 import { createAgentHostResourceUriMapper, identityAgentHostResourceUriMapper, IAgentHostResourceUriMapper } from '../../../../../../platform/agentHost/common/agentHostUri.js';
 import { createSessionState, RootState, SessionState, SessionStatus, StateComponents } from '../../../../../../platform/agentHost/common/state/sessionState.js';
 import { IOutputService } from '../../../../../services/output/common/output.js';
@@ -37,7 +37,7 @@ import { AbstractMessageLogger, ILogService, ILoggerService, LogLevel, NullLogSe
 import { ILabelService } from '../../../../../../platform/label/common/label.js';
 import { ConfigurationTarget, IConfigurationService } from '../../../../../../platform/configuration/common/configuration.js';
 import { IDefaultAccountService } from '../../../../../../platform/defaultAccount/common/defaultAccount.js';
-import { INotification, INotificationHandle, INotificationService, Severity } from '../../../../../../platform/notification/common/notification.js';
+import { INotification, INotificationHandle, INotificationService, IPromptChoice, Severity } from '../../../../../../platform/notification/common/notification.js';
 import { TestNotificationService } from '../../../../../../platform/notification/test/common/testNotificationService.js';
 import { ICopilotConnectorsService } from '../../../browser/aiCustomization/copilotConnectorsService.js';
 import { TestConfigurationService } from '../../../../../../platform/configuration/test/common/testConfigurationService.js';
@@ -161,6 +161,10 @@ class TestAgentHostCustomizationService extends AbstractAgentHostCustomizationSe
 
 	setMcpAuthenticationVerificationTimeout(timeoutMs: number): void {
 		this._mcpAuthenticationVerificationTimeoutMs = timeoutMs;
+	}
+
+	setCopilotConnectorReconnectVerificationTimeout(timeoutMs: number): void {
+		this._copilotConnectorReconnectVerificationTimeoutMs = timeoutMs;
 	}
 
 	/** Replaces a target's customizations as the host would, notifying observers. */
@@ -1275,9 +1279,10 @@ suite('AbstractAgentHostCustomizationService', () => {
 			id: 'connector-session', accessToken: 'connector-token', scopes: ['read:user', 'user:email', 'write:plugin_gateway_connections'], account: { id: 'test-account', label: 'Test Account' },
 		};
 
-		function createConnectorSut(onRefresh: (sut: TestAgentHostCustomizationService) => Promise<void> | void, options: { readonly authorizationError?: Error; readonly authenticationSessions?: AuthenticationSession[] } = {}) {
+		function createConnectorSut(onRefresh: (sut: TestAgentHostCustomizationService) => Promise<void> | void, options: { readonly authorizationError?: Error; readonly authenticationSessions?: AuthenticationSession[]; readonly reconnect?: (interactive: boolean) => Promise<boolean> } = {}) {
 			const operations: string[] = [];
 			const notifications: string[] = [];
+			const prompts: IPromptChoice[][] = [];
 			const logs: string[] = [];
 			const sut: TestAgentHostCustomizationService = createSut(undefined, {
 				authenticationSessions: options.authenticationSessions ?? [fullScopeSession],
@@ -1286,6 +1291,11 @@ suite('AbstractAgentHostCustomizationService', () => {
 					instantiationService.stub(INotificationService, new class extends mock<INotificationService>() {
 						override notify(notification: INotification): INotificationHandle {
 							notifications.push(`${notification.severity}:${notification.message}`);
+							return new class extends mock<INotificationHandle>() { }();
+						}
+						override prompt(severity: Severity, message: string, choices: IPromptChoice[]): INotificationHandle {
+							notifications.push(`${severity}:${message}`);
+							prompts.push(choices);
 							return new class extends mock<INotificationHandle>() { }();
 						}
 					}());
@@ -1301,11 +1311,115 @@ suite('AbstractAgentHostCustomizationService', () => {
 							operations.push(`refresh:${connectorName}`);
 							await onRefresh(sut);
 						}
+						override async reconnect(name: string, interactive: boolean): Promise<boolean> {
+							operations.push(`reconnect:${name}:${interactive ? 'interactive' : 'silent'}`);
+							return options.reconnect ? options.reconnect(interactive) : true;
+						}
 					}());
 				},
 			});
-			return { sut, operations, notifications, logs };
+			return { sut, operations, notifications, prompts, logs };
 		}
+
+		suite('automatic reconnect', () => {
+			const meta = withMcpServerConnectorNameMeta(withMcpServerDisplayNameMeta(undefined, 'Work IQ'), 'workiqmcp');
+			const reconnectRequired: McpServerCustomization = {
+				...mcpServer('workiq', 'connector-workiq'),
+				_meta: meta,
+				state: { kind: McpServerStatus.Error, error: { errorType: copilotConnectorReconnectRequiredErrorType, message: 'Reconnect Work IQ' } },
+			};
+			const withState = (state: McpServerState): McpServerCustomization => ({ ...reconnectRequired, state });
+			const reconnectNotification = `${Severity.Warning}:Work IQ (Connector) lost its connection and could not reconnect automatically. Reconnect it to use its tools again.`;
+
+			test('silently reconnects once and reports the server as authenticating until it is ready', async () => {
+				const session = URI.parse('vscode-agent-session:///session-1');
+				const target = new FakeTarget([reconnectRequired]);
+				const reconnected = new DeferredPromise<boolean>();
+				const { sut, operations, notifications } = createConnectorSut(() => { }, { reconnect: () => reconnected.p });
+				sut.setTarget(session, target);
+
+				const reconnecting = sut.getMcpServers(session)[0].authenticating;
+				const repeated = sut.getMcpServers(session)[0].authenticating;
+				reconnected.complete(true);
+				await timeout(0);
+				const verifying = sut.getMcpServers(session)[0].authenticating;
+				sut.updateTarget(target, [withState({ kind: McpServerStatus.Starting })]);
+				sut.updateTarget(target, [withState({ kind: McpServerStatus.Ready })]);
+				const ready = sut.getMcpServers(session)[0].authenticating;
+				assert.deepStrictEqual({ reconnecting, repeated, verifying, ready, operations, notifications }, {
+					reconnecting: true,
+					repeated: true,
+					verifying: true,
+					ready: false,
+					operations: ['reconnect:workiqmcp:silent'],
+					notifications: [],
+				});
+			});
+
+			test('asks the user to reconnect when a silent reconnect needs consent, and reconnects interactively on request', async () => {
+				const session = URI.parse('vscode-agent-session:///session-1');
+				const target = new FakeTarget([reconnectRequired]);
+				const { sut, operations, notifications, prompts } = createConnectorSut(() => { }, { reconnect: async interactive => interactive });
+				sut.setTarget(session, target);
+
+				sut.getMcpServers(session);
+				await timeout(0);
+				const afterFailure = sut.getMcpServers(session)[0].authenticating;
+				await prompts[0][0].run();
+				const afterUserReconnect = sut.getMcpServers(session)[0].authenticating;
+				assert.deepStrictEqual({ afterFailure, afterUserReconnect, choices: prompts.map(choices => choices.map(choice => choice.label)), operations, notifications }, {
+					afterFailure: false,
+					afterUserReconnect: true,
+					choices: [['Reconnect']],
+					operations: ['reconnect:workiqmcp:silent', 'reconnect:workiqmcp:interactive'],
+					notifications: [reconnectNotification],
+				});
+			});
+
+			test('asks the user to reconnect when the connection is still broken after the restart', async () => {
+				const session = URI.parse('vscode-agent-session:///session-1');
+				const target = new FakeTarget([reconnectRequired]);
+				const { sut, operations, notifications } = createConnectorSut(() => { });
+				sut.setTarget(session, target);
+
+				sut.getMcpServers(session);
+				await timeout(0);
+				sut.updateTarget(target, [withState({ kind: McpServerStatus.Starting })]);
+				sut.updateTarget(target, [reconnectRequired]);
+				const afterFailure = sut.getMcpServers(session)[0].authenticating;
+				sut.updateTarget(target, [reconnectRequired]);
+				assert.deepStrictEqual({ afterFailure, operations, notifications }, {
+					afterFailure: false,
+					operations: ['reconnect:workiqmcp:silent'],
+					notifications: [reconnectNotification],
+				});
+			});
+
+			test('asks the user to reconnect when the servers do not become ready in time', async () => {
+				const session = URI.parse('vscode-agent-session:///session-1');
+				const target = new FakeTarget([reconnectRequired]);
+				const { sut, notifications } = createConnectorSut(() => { });
+				sut.setCopilotConnectorReconnectVerificationTimeout(0);
+				sut.setTarget(session, target);
+
+				sut.getMcpServers(session);
+				await timeout(0);
+				await timeout(0);
+				assert.deepStrictEqual({ authenticating: sut.getMcpServers(session)[0].authenticating, notifications }, {
+					authenticating: false,
+					notifications: [reconnectNotification],
+				});
+			});
+
+			test('does not reconnect servers that are not owned by a Connector', async () => {
+				const session = URI.parse('vscode-agent-session:///session-1');
+				const target = new FakeTarget([{ ...reconnectRequired, _meta: undefined }]);
+				const { sut, operations } = createConnectorSut(() => { });
+				sut.setTarget(session, target);
+
+				assert.deepStrictEqual({ authenticating: sut.getMcpServers(session)[0].authenticating, operations }, { authenticating: false, operations: [] });
+			});
+		});
 
 		test('signs in through Connector authorization by published Connector name and forwards no MCP token', async () => {
 			const readStatus = captureStatus();

@@ -1767,6 +1767,72 @@ suite('CopilotConnectorsService', () => {
 		});
 	});
 
+	test('silently reconnects a broken connection with the existing authorization and restarts its sessions', async () => {
+		const fixture = createFixture([
+			{ body: { status: 'Connected', provisioning_state: 'Succeeded' } },
+			{ body: catalogResponse('connected') },
+		]);
+		const reconnected = await fixture.service.reconnect('mail', false, CancellationToken.None);
+		assert.deepStrictEqual({
+			reconnected,
+			methods: fixture.requests.map(request => request.type),
+			callers: fixture.apiRequests.map(request => request.options?.caller),
+			opened: fixture.opened,
+			consent: fixture.consentCalls.length,
+			reconciliations: fixture.reconciliationNames,
+			outcome: fixture.telemetryService.events.filter(event => event.name === 'copilotConnectors.connectionAction').map(event => [event.data.action, event.data.outcome]),
+		}, {
+			reconnected: true,
+			methods: ['PUT', 'GET'],
+			callers: ['copilotConnectors.reconnect', 'copilotConnectors.query'],
+			opened: [],
+			consent: 0,
+			reconciliations: [undefined, 'mail'],
+			outcome: [['reconnect', 'success']],
+		});
+	});
+
+	test('a silent reconnect leaves consent to the user without opening the browser', async () => {
+		const fixture = createFixture([
+			{ body: { status: 'Unauthenticated', provisioning_state: 'Succeeded', consent_link: 'https://github.com/settings/copilot/connectors/mail' } },
+		]);
+		const reconnected = await fixture.service.reconnect('mail', false, CancellationToken.None);
+		assert.deepStrictEqual({
+			reconnected,
+			methods: fixture.requests.map(request => request.type),
+			opened: fixture.opened,
+			consent: fixture.consentCalls.length,
+			outcome: fixture.telemetryService.events.filter(event => event.name === 'copilotConnectors.connectionAction').map(event => [event.data.action, event.data.outcome]),
+		}, { reconnected: false, methods: ['PUT'], opened: [], consent: 0, outcome: [['reconnect', 'userActionRequired']] });
+	});
+
+	test('a silent reconnect without Connector authorization neither prompts nor requests', async () => {
+		const fixture = createFixture([]);
+		fixture.setSessions([{ ...fixture.initialSession, scopes: ['read:user'] }]);
+		const reconnected = await fixture.service.reconnect('mail', false, CancellationToken.None);
+		assert.deepStrictEqual({ reconnected, requests: fixture.requests.length, opened: fixture.opened, consent: fixture.consentCalls.length }, {
+			reconnected: false, requests: 0, opened: [], consent: 0,
+		});
+	});
+
+	test('an interactive reconnect disconnects and connects again through consent', async () => {
+		const fixture = createFixture([
+			{ body: catalogResponse('connected') },
+			{ status: 204 },
+			{ body: catalogResponse('not_connected') },
+			{ body: catalogResponse('not_connected') },
+			{ body: { status: 'Unauthenticated', provisioning_state: 'Succeeded', consent_link: 'https://github.com/settings/copilot/connectors/mail' } },
+			{ body: catalogResponse('connected') },
+		]);
+		const reconnected = await fixture.service.reconnect('mail', true, CancellationToken.None);
+		assert.deepStrictEqual({ reconnected, methods: fixture.requests.map(request => request.type), opened: fixture.opened, status: fixture.service.connectors[0].connectionStatus }, {
+			reconnected: true,
+			methods: ['GET', 'DELETE', 'GET', 'GET', 'PUT', 'GET'],
+			opened: ['https://github.com/settings/copilot/connectors/mail'],
+			status: 'connected',
+		});
+	});
+
 	test('keeps authoritative connector state when live Agent Host refresh fails', async () => {
 		const fixture = createFixture([{ body: catalogResponse('connected') }]);
 		fixture.setReconciliationError(new Error('Agent Host unavailable'));

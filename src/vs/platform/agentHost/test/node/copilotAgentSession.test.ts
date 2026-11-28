@@ -33782,7 +33782,7 @@ Use the attached image as context.
 				error: result.error,
 				starts: mockSession.mcpStartServerCalls,
 			}, {
-				state: { kind: McpServerStatus.Error, error: { errorType: 'mcp-server-failed', message: connectorReconnectMessage } },
+				state: { kind: McpServerStatus.Error, error: { errorType: 'copilot-connector-reconnect-required', message: connectorReconnectMessage } },
 				enabled: true,
 				candidates: [{ name: proxy.name, description: proxy.description }],
 				references: [proxy.name],
@@ -33810,7 +33810,7 @@ Use the attached image as context.
 				afterOwnership: session.topLevelMcpCustomizations().find(server => server.name === 'connector-workiq')?.state,
 			}, {
 				beforeOwnership: undefined,
-				afterOwnership: { kind: McpServerStatus.Error, error: { errorType: 'mcp-server-failed', message: connectorReconnectMessage } },
+				afterOwnership: { kind: McpServerStatus.Error, error: { errorType: 'copilot-connector-reconnect-required', message: connectorReconnectMessage } },
 			});
 		});
 
@@ -33837,7 +33837,7 @@ Use the attached image as context.
 				starts: mockSession.mcpStartServerCalls,
 				discovered: mockSession.mcpListToolsCalls.some(call => call.serverName === 'connector-workiq'),
 			}, {
-				failedState: { kind: McpServerStatus.Error, error: { errorType: 'mcp-server-failed', message: connectorReconnectMessage } },
+				failedState: { kind: McpServerStatus.Error, error: { errorType: 'copilot-connector-reconnect-required', message: connectorReconnectMessage } },
 				resultType: 'success',
 				starts: [],
 				discovered: true,
@@ -33910,7 +33910,7 @@ Use the attached image as context.
 			mockSession.mcpStartServerError = new Error('ordinary start failure');
 			await assert.rejects(session.startMcpServer(server.id), { message: 'ordinary start failure' });
 			assert.deepStrictEqual({ first, replacement }, {
-				first: { kind: McpServerStatus.Error, error: { errorType: 'mcp-server-failed', message: connectorReconnectMessage } },
+				first: { kind: McpServerStatus.Error, error: { errorType: 'copilot-connector-reconnect-required', message: connectorReconnectMessage } },
 				replacement: { kind: McpServerStatus.Error, error: { errorType: 'mcp-server-failed', message: 'MCP server failed to start' } },
 			});
 		});
@@ -33930,7 +33930,7 @@ Use the attached image as context.
 				stopCalls: mockSession.mcpStopServerCalls,
 				startCalls: mockSession.mcpStartServerCalls,
 			}, {
-				failedState: { kind: McpServerStatus.Error, error: { errorType: 'mcp-server-failed', message: connectorReconnectMessage } },
+				failedState: { kind: McpServerStatus.Error, error: { errorType: 'copilot-connector-reconnect-required', message: connectorReconnectMessage } },
 				stopCalls: [{ serverName: 'connector-workiq' }],
 				startCalls: [{ serverName: 'connector-workiq' }],
 			});

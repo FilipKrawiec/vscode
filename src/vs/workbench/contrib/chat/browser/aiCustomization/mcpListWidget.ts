@@ -657,8 +657,9 @@ export class McpServerItemRenderer extends Disposable implements IListRenderer<I
 		const presentation = getMcpStatusPresentation(state, disabledReason);
 		templateData.sessionStartBadge.style.display = state === 'waitingForSessionStart' ? '' : 'none';
 		const activeSessionServer = currentEntry && getActiveSessionServer(currentEntry);
-		if (element.type === 'connector-item' || activeSessionServer?.connectorName || getActiveSessionServer(element)?.connectorName || templateData.renderedConnectorError) {
-			const message = activeSessionServer?.state?.kind === McpServerStatus.Error
+		const isConnector = element.type === 'connector-item' || !!activeSessionServer?.connectorName;
+		if (isConnector || getActiveSessionServer(element)?.connectorName || templateData.renderedConnectorError) {
+			const message = isConnector && activeSessionServer?.state?.kind === McpServerStatus.Error
 				? getMcpErrorMessage(state, activeSessionServer.state.error.message)
 				: undefined;
 			templateData.renderedConnectorError = message !== undefined;

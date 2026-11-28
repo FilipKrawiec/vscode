@@ -13,6 +13,12 @@ const controllingSettingKey = 'vscode.mcpServerControllingSetting';
 const connectorNameKey = 'vscode.mcpServerConnectorName';
 const routingServersKey = 'vscode.mcpRoutingServers';
 
+/**
+ * `errorType` of a Copilot Connector server whose connection the Connector service reported as broken and
+ * not retryable. Only reconnecting the Connector, which refreshes its authorization, recovers it.
+ */
+export const copilotConnectorReconnectRequiredErrorType = 'copilot-connector-reconnect-required';
+
 /** Reads the servers with registered routing tools on this chat. */
 export function readMcpRoutingServers(session: { readonly _meta?: Record<string, unknown> } | undefined, chat: string): readonly string[] {
 	const entries = session?._meta?.[routingServersKey];

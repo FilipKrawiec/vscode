@@ -162,7 +162,7 @@ import type { IAgentHostScopedCredential } from '../../common/agentHostCredentia
 import type { ErrorInfo, ProtectedResourceMetadata } from '../../common/state/protocol/common/state.js';
 import { CopilotSlashCommandProvider } from './copilotSlashCommandProvider.js';
 import { CopilotMcpToolRoutingCache, getMcpRoutingCacheKey, getMcpRoutingProxyName, type ICopilotMcpRoutingServer, type ICopilotMcpRoutingTool } from './copilotMcpToolRoutingCache.js';
-import { readMcpRoutingServers, readMcpServerSource, withMcpRoutingServers } from '../../common/meta/mcpCustomizationMeta.js';
+import { copilotConnectorReconnectRequiredErrorType, readMcpRoutingServers, readMcpServerSource, withMcpRoutingServers } from '../../common/meta/mcpCustomizationMeta.js';
 import { readRuntimePluginEnablement } from '../../common/meta/pluginEnablementMeta.js';
 import { AgentHostStateManager, IAgentHostStateManager } from '../agentHostStateManager.js';
 import { type CopilotPluginReloadReason, getCopilotCustomizationCommandHandler, installCopilotPlugin, type ICopilotMcpCommandServer, type ICopilotPluginCommandApi, removeCopilotPluginMarketplace } from './copilotCustomizationCommandDisplay.js';
@@ -14280,14 +14280,15 @@ export class CopilotAgentSession extends Disposable {
 				const previous = this._mcpCustomizations.stateForServer(name);
 				return { kind: McpServerStatus.Starting, blocking: previous?.kind === McpServerStatus.Starting ? previous.blocking ?? true : true };
 			}
-			case 'failed':
+			case 'failed': {
+				const reconnectMessage = this._copilotConnectorReconnectMessage(name);
 				return {
 					kind: McpServerStatus.Error,
-					error: {
-						errorType: 'mcp-server-failed',
-						message: this._copilotConnectorReconnectMessage(name) ?? error ?? 'MCP server failed to start',
-					},
+					error: reconnectMessage
+						? { errorType: copilotConnectorReconnectRequiredErrorType, message: reconnectMessage }
+						: { errorType: 'mcp-server-failed', message: error ?? 'MCP server failed to start' },
 				};
+			}
 			case 'pending': {
 				const previous = this._mcpCustomizations.stateForServer(name);
 				if (hasPendingAuthentication && previous?.kind === McpServerStatus.AuthRequired) {
@@ -14307,7 +14308,7 @@ export class CopilotAgentSession extends Disposable {
 				this._lastMcpAuthRequirements.delete(name);
 				const message = this._copilotConnectorReconnectMessage(name);
 				return message
-					? { kind: McpServerStatus.Error, error: { errorType: 'mcp-server-failed', message } }
+					? { kind: McpServerStatus.Error, error: { errorType: copilotConnectorReconnectRequiredErrorType, message } }
 					: { kind: McpServerStatus.Stopped };
 			}
 			case 'disabled':
