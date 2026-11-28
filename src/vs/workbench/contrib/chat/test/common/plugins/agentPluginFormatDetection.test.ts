@@ -14,7 +14,7 @@ import { URI } from '../../../../../../base/common/uri.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../../../base/test/common/utils.js';
 import { runWithFakedTimers } from '../../../../../../base/test/common/timeTravelScheduler.js';
 import { FileService } from '../../../../../../platform/files/common/fileService.js';
-import { IFileService } from '../../../../../../platform/files/common/files.js';
+import { IFileService, IWatchOptions } from '../../../../../../platform/files/common/files.js';
 import { InMemoryFileSystemProvider } from '../../../../../../platform/files/common/inMemoryFilesystemProvider.js';
 import { IInstantiationService } from '../../../../../../platform/instantiation/common/instantiation.js';
 import { TestInstantiationService } from '../../../../../../platform/instantiation/test/common/instantiationServiceMock.js';
@@ -1515,17 +1515,19 @@ suite('AgentPlugin format detection', () => {
 		});
 	}));
 
-	test('skips uncorrelated recursive watch when plugin root is an opened workspace folder', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
+	test('skips uncorrelated recursive watch when plugin root is an opened workspace folder while keeping correlated component watches', () => runWithFakedTimers({ useFakeTimers: true }, async () => {
 		await writeFile('/workspace/plugin.json', JSON.stringify({
 			$schema: AGENT_PLUGIN_SCHEMA,
 			name: 'workspace-plugin',
 			version: '1.0.0',
 		}));
+		await writeFile('/workspace/skills/alpha/SKILL.md', '---\nname: alpha\ndescription: Initial\n---');
 		const onDidChangeFolders = store.add(new Emitter<IWorkspaceFoldersChangeEvent>());
 		const mutableContextService = new class extends TestContextService {
 			override get onDidChangeWorkspaceFolders() { return onDidChangeFolders.event; }
 		}(testWorkspace(workspaceRoot));
 		const watchSpy = sinon.spy(fileService, 'watch');
+		const createWatcherSpy = sinon.spy(fileService, 'createWatcher');
 
 		const discovery = store.add(new TestPluginDiscovery(
 			fileService,
@@ -1536,27 +1538,42 @@ suite('AgentPlugin format detection', () => {
 		discovery.start(mockEnablementModel);
 		await discovery.setSourcesAndRefresh([workspaceRoot]);
 
-		const watchedWhileOpen = watchSpy.getCalls().map(call => call.args[0].toString());
+		const getUncorrelatedRecursiveWatches = () => watchSpy.getCalls()
+			.filter(call => {
+				const options: IWatchOptions | undefined = call.args[1];
+				return options?.recursive === true && options.correlationId === undefined;
+			})
+			.map(call => call.args[0].toString());
+
+		const watchedWhileOpen = getUncorrelatedRecursiveWatches();
 		const plugin = getDiscoveredPlugins(discovery)[0];
+		await waitForState(plugin.skills, skills => skills.length === 1);
+		const correlatedTargetsWhileOpen = new Set(createWatcherSpy.getCalls().map(call => call.args[0].toString()));
 		const versionBefore = plugin.contentVersion!.get();
 
 		await writeFile('/workspace/com.github.copilot/agents/live.agent.md', '---\nname: Live\n---\n');
 		await waitForState(plugin.agents, agents => agents.some(agent => agent.name === 'live.agent'));
 		const versionAfterEdit = plugin.contentVersion!.get();
 
-		// Removing the folder from the workspace should start watching it directly.
+		// Removing the folder from the workspace should start watching it recursively.
 		const previousFolders = mutableContextService.getWorkspace().folders;
 		const nextWorkspace = testWorkspace(URI.from({ scheme: Schemas.inMemory, path: '/other-workspace' }));
 		mutableContextService.setWorkspace(nextWorkspace);
 		onDidChangeFolders.fire({ added: nextWorkspace.folders, removed: previousFolders, changed: [] });
-		const watchedAfterClose = watchSpy.getCalls().map(call => call.args[0].toString());
+		const watchedAfterClose = getUncorrelatedRecursiveWatches();
 
 		assert.deepStrictEqual({
 			watchedWhileOpen,
+			watchesAgentsWhileOpen: correlatedTargetsWhileOpen.has(URI.from({ scheme: Schemas.inMemory, path: '/workspace/com.github.copilot/agents' }).toString()),
+			watchesSkillsWhileOpen: correlatedTargetsWhileOpen.has(URI.from({ scheme: Schemas.inMemory, path: '/workspace/skills' }).toString()),
+			watchesSkillSubdirWhileOpen: correlatedTargetsWhileOpen.has(URI.from({ scheme: Schemas.inMemory, path: '/workspace/skills/alpha' }).toString()),
 			bumpedWhileOpen: versionAfterEdit > versionBefore,
 			watchedAfterClose,
 		}, {
 			watchedWhileOpen: [],
+			watchesAgentsWhileOpen: true,
+			watchesSkillsWhileOpen: true,
+			watchesSkillSubdirWhileOpen: true,
 			bumpedWhileOpen: true,
 			watchedAfterClose: [workspaceRoot.toString()],
 		});

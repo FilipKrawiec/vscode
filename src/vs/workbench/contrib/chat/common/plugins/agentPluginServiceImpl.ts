@@ -9,7 +9,7 @@ import { arrayEquals } from '../../../../../base/common/equals.js';
 import { Iterable } from '../../../../../base/common/iterator.js';
 import { parse as parseJSONC } from '../../../../../base/common/json.js';
 import { untildify } from '../../../../../base/common/labels.js';
-import { Disposable, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
+import { Disposable, DisposableMap, DisposableStore, IDisposable, MutableDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
 import { Schemas } from '../../../../../base/common/network.js';
 import { equals } from '../../../../../base/common/objects.js';
 import { autorun, derived, derivedOpts, IObservable, IReader, ISettableObservable, ITransaction, observableFromEvent, ObservablePromise, observableSignal, observableValue, transaction } from '../../../../../base/common/observable.js';
@@ -470,13 +470,31 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 
 				const dirs = resolvePluginComponentDirs(uri, format, prop, defaultPath, section, repositoryUri);
 				if (watchPluginContents) {
+					const onComponentChange = () => {
+						bumpContentVersion();
+						changeTrigger.trigger(undefined);
+					};
 					const insideDirs: URI[] = [];
-					const externalDirs: URI[] = [];
 					for (const d of dirs) {
+						// Keep a correlated non-recursive watcher on every component path so edits
+						// still refresh discovery and `contentVersion` when an opened workspace excludes
+						// the path via `files.watcherExclude`, or when the path is a file or symlink.
+						const directWatcher = reader.store.add(this._fileService.createWatcher(d, { recursive: false, excludes: [] }));
+						reader.store.add(directWatcher.onDidChange(change => {
+							if (isRelevantPluginChange(d, change)) {
+								onComponentChange();
+							}
+						}));
+
 						if (extUriBiasedIgnorePathCase.isEqualOrParent(d, uri)) {
 							insideDirs.push(d);
+							reader.store.add(this._watchSymlinkedComponentDir(uri, d, pluginFileChanges!.event, directWatcher.onDidChange, onComponentChange));
 						} else {
-							externalDirs.push(d);
+							reader.store.add(this._watchExternalComponentDir(d, directWatcher.onDidChange, onComponentChange));
+						}
+
+						if (prop === 'skills') {
+							reader.store.add(this._watchWorkspaceSkillSubdirs(d, directWatcher.onDidChange, onComponentChange));
 						}
 					}
 					if (insideDirs.length > 0) {
@@ -484,12 +502,6 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 							if (insideDirs.some(dir => isRelevantPluginChange(dir, change))) {
 								changeTrigger.trigger(undefined);
 							}
-						}));
-					}
-					for (const d of externalDirs) {
-						reader.store.add(this._watchExternalComponentPath(d, () => {
-							bumpContentVersion();
-							changeTrigger.trigger(undefined);
 						}));
 					}
 				}
@@ -573,6 +585,23 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 				}
 				pluginFileChanges!.fire(change);
 			}));
+
+			// Retain correlated non-recursive manifest watchers so manifest edits still fire
+			// when an opened workspace excludes them via `files.watcherExclude` or symlinks.
+			const rootManifestWatcher = store.add(this._fileService.createWatcher(uri, { recursive: false, excludes: [] }));
+			store.add(rootManifestWatcher.onDidChange(change => {
+				if (change.affects(agentManifestUri)) {
+					bumpContentVersion();
+					void readManifest();
+				}
+			}));
+			if (!isEqual(manifestUri, agentManifestUri)) {
+				const manifestWatcher = store.add(this._fileService.createWatcher(manifestUri, { recursive: false, excludes: [] }));
+				store.add(manifestWatcher.onDidChange(() => {
+					bumpContentVersion();
+					void readManifest();
+				}));
+			}
 		}
 		store.add(this._fileService.onDidRunOperation(event => {
 			if (isEqual(event.resource, agentManifestUri)) {
@@ -646,49 +675,256 @@ export abstract class AbstractAgentPluginDiscovery extends Disposable implements
 		return store;
 	}
 
+	private async _tryRealpath(resource: URI): Promise<URI | undefined> {
+		if (typeof this._fileService.realpath !== 'function') {
+			return undefined;
+		}
+		try {
+			return await this._fileService.realpath(resource);
+		} catch {
+			return undefined;
+		}
+	}
+
 	/**
-	 * Watches a component path resolved outside the plugin root (for example via
-	 * `repositoryUri`). Directories use recursive watching; files and not-yet-existing
-	 * paths use a correlated non-recursive watcher because `ParcelWatcher` rejects
-	 * non-directory paths.
+	 * Watches component paths reached through a directory symlink (either the
+	 * component directory itself or a symlinked ancestor under `pluginRoot`),
+	 * since `ParcelWatcher` does not follow nested directory symlinks.
 	 */
-	private _watchExternalComponentPath(path: URI, onChange: () => void): IDisposable {
+	private _watchSymlinkedComponentDir(
+		pluginRoot: URI,
+		componentPath: URI,
+		pluginRootChanges: Event<FileChangesEvent>,
+		directChanges: Event<FileChangesEvent>,
+		onChange: () => void,
+	): IDisposable {
 		const store = new DisposableStore();
-		const watcher = store.add(new MutableDisposable<IDisposable>());
+		const targetWatch = store.add(new MutableDisposable<IDisposable>());
 		let disposed = false;
+		let currentTargetKey: string | undefined;
+		let refreshSeq = 0;
 		store.add(toDisposable(() => { disposed = true; }));
 
-		const attachNonRecursive = (recheckOnChange: boolean) => {
-			const inner = new DisposableStore();
-			const fileWatcher = inner.add(this._fileService.createWatcher(path, { recursive: false, excludes: [] }));
-			inner.add(fileWatcher.onDidChange(() => {
-				onChange();
-				if (recheckOnChange) {
-					void resolveKind();
-				}
-			}));
-			watcher.value = inner;
+		const clearTargetWatch = () => {
+			targetWatch.clear();
+			currentTargetKey = undefined;
 		};
 
-		const resolveKind = async () => {
+		const refresh = async () => {
+			const seq = ++refreshSeq;
+			const realRoot = await this._tryRealpath(pluginRoot);
+			if (disposed || seq !== refreshSeq || !realRoot) {
+				if (!disposed && seq === refreshSeq) {
+					clearTargetWatch();
+				}
+				return;
+			}
+
+			// Walk up from `componentPath` toward `pluginRoot` to find the nearest existing
+			// path so a symlinked ancestor (e.g. `com.github.copilot -> /ext/copilot`) is
+			// detected even before its `agents/` child directory exists.
+			let candidate = componentPath;
+			let realCandidate: URI | undefined;
+			while (extUriBiasedIgnorePathCase.isEqualOrParent(candidate, pluginRoot) && !extUriBiasedIgnorePathCase.isEqual(candidate, pluginRoot)) {
+				realCandidate = await this._tryRealpath(candidate);
+				if (disposed || seq !== refreshSeq) {
+					return;
+				}
+				if (realCandidate) {
+					break;
+				}
+				const parent = dirname(candidate);
+				if (extUriBiasedIgnorePathCase.isEqual(parent, candidate)) {
+					break;
+				}
+				candidate = parent;
+			}
+
+			if (!realCandidate) {
+				clearTargetWatch();
+				return;
+			}
+
+			const relToCandidate = extUriBiasedIgnorePathCase.relativePath(pluginRoot, candidate);
+			const expectedReal = relToCandidate ? joinPath(realRoot, ...relToCandidate.split('/')) : realRoot;
+			if (extUriBiasedIgnorePathCase.isEqual(realCandidate, expectedReal)) {
+				clearTargetWatch();
+				return;
+			}
+
+			const tailRel = extUriBiasedIgnorePathCase.relativePath(candidate, componentPath);
+			const realTarget = tailRel ? joinPath(realCandidate, ...tailRel.split('/')) : realCandidate;
+
+			if (extUriBiasedIgnorePathCase.isEqualOrParent(realTarget, realRoot)) {
+				// Internal symlink pointing elsewhere inside the same plugin root: map back to
+				// `pluginRoot`-space and observe changes already reported by the root watcher.
+				const inPluginRel = extUriBiasedIgnorePathCase.relativePath(realRoot, realTarget);
+				const inPluginTarget = inPluginRel ? joinPath(pluginRoot, ...inPluginRel.split('/')) : pluginRoot;
+				const key = `internal:${extUriBiasedIgnorePathCase.getComparisonKey(inPluginTarget)}`;
+				if (key === currentTargetKey) {
+					return;
+				}
+				currentTargetKey = key;
+				targetWatch.value = pluginRootChanges(change => {
+					if (isRelevantPluginChange(inPluginTarget, change)) {
+						onChange();
+					}
+				});
+				return;
+			}
+
+			let isDirectory = false;
+			try {
+				isDirectory = (await this._fileService.stat(realCandidate)).isDirectory;
+			} catch {
+				// File/target disappeared between realpath and stat; re-checked on next change.
+			}
+			if (disposed || seq !== refreshSeq) {
+				return;
+			}
+			if (!isDirectory) {
+				// Regular files are already watched by the caller's correlated non-recursive watcher.
+				clearTargetWatch();
+				return;
+			}
+
+			const key = `external:${extUriBiasedIgnorePathCase.getComparisonKey(realCandidate)}|${extUriBiasedIgnorePathCase.getComparisonKey(realTarget)}`;
+			if (key === currentTargetKey) {
+				return;
+			}
+			currentTargetKey = key;
+			targetWatch.value = this._watchDirectoryRecursively(realCandidate, change => {
+				if (isRelevantPluginChange(realTarget, change)) {
+					onChange();
+					if (!extUriBiasedIgnorePathCase.isEqual(realCandidate, realTarget) && (change.gotAdded() || change.gotDeleted())) {
+						void refresh();
+					}
+				}
+			});
+		};
+
+		store.add(directChanges(() => void refresh()));
+		store.add(pluginRootChanges(change => {
+			if (!change.gotAdded() && !change.gotDeleted()) {
+				return;
+			}
+			let cursor = componentPath;
+			while (extUriBiasedIgnorePathCase.isEqualOrParent(cursor, pluginRoot) && !extUriBiasedIgnorePathCase.isEqual(cursor, pluginRoot)) {
+				if (change.affects(cursor)) {
+					void refresh();
+					return;
+				}
+				const parent = dirname(cursor);
+				if (extUriBiasedIgnorePathCase.isEqual(parent, cursor)) {
+					break;
+				}
+				cursor = parent;
+			}
+		}));
+
+		void refresh();
+		return store;
+	}
+
+	/**
+	 * Adds recursive watching for a component directory resolved outside the plugin
+	 * root (for example via `repositoryUri`). Files and non-existent paths are already
+	 * covered by the caller's correlated non-recursive watcher.
+	 */
+	private _watchExternalComponentDir(path: URI, directChanges: Event<FileChangesEvent>, onChange: () => void): IDisposable {
+		const store = new DisposableStore();
+		const recursiveWatch = store.add(new MutableDisposable<IDisposable>());
+		let disposed = false;
+		let resolveSeq = 0;
+		store.add(toDisposable(() => { disposed = true; }));
+
+		const sync = async () => {
+			const seq = ++resolveSeq;
 			try {
 				const stat = await this._fileService.stat(path);
-				if (disposed) {
+				if (disposed || seq !== resolveSeq) {
 					return;
 				}
 				if (stat.isDirectory) {
-					watcher.value = this._watchDirectoryRecursively(path, () => onChange());
+					if (!recursiveWatch.value) {
+						recursiveWatch.value = this._watchDirectoryRecursively(path, () => onChange());
+					}
 				} else {
-					attachNonRecursive(false);
+					recursiveWatch.clear();
 				}
 			} catch {
-				if (!disposed) {
-					attachNonRecursive(true);
+				if (!disposed && seq === resolveSeq) {
+					recursiveWatch.clear();
 				}
 			}
 		};
 
-		void resolveKind();
+		store.add(directChanges(() => void sync()));
+		void sync();
+		return store;
+	}
+
+	/**
+	 * When a plugin's `skills` directory sits inside an opened workspace folder,
+	 * `WorkspaceWatcher`'s `files.watcherExclude` can hide nested `skills/<name>/SKILL.md`
+	 * edits. Watch immediate subdirectories with correlated non-recursive watchers so
+	 * workspace exclusions remain intact while skill edits still trigger refreshes.
+	 */
+	private _watchWorkspaceSkillSubdirs(skillsDir: URI, directChanges: Event<FileChangesEvent>, onChange: () => void): IDisposable {
+		const store = new DisposableStore();
+		const subdirWatchers = store.add(new DisposableMap<string, IDisposable>());
+		let disposed = false;
+		let syncSeq = 0;
+		store.add(toDisposable(() => { disposed = true; }));
+
+		const sync = async () => {
+			const seq = ++syncSeq;
+			const inWorkspace = this._workspaceContextService.getWorkspace().folders
+				.some(folder => extUriBiasedIgnorePathCase.isEqualOrParent(skillsDir, folder.uri));
+			if (!inWorkspace) {
+				subdirWatchers.clearAndDisposeAll();
+				return;
+			}
+
+			const nextDirs = new Map<string, URI>();
+			try {
+				const stat = await this._fileService.resolve(skillsDir);
+				if (disposed || seq !== syncSeq) {
+					return;
+				}
+				for (const child of stat.children ?? []) {
+					if (child.isDirectory && !IGNORED_PLUGIN_DIR_NAMES.has(child.name.toLowerCase())) {
+						nextDirs.set(extUriBiasedIgnorePathCase.getComparisonKey(child.resource), child.resource);
+					}
+				}
+			} catch {
+				if (disposed || seq !== syncSeq) {
+					return;
+				}
+			}
+
+			for (const existingKey of Array.from(subdirWatchers.keys())) {
+				if (!nextDirs.has(existingKey)) {
+					subdirWatchers.deleteAndDispose(existingKey);
+				}
+			}
+			for (const [key, childDir] of nextDirs) {
+				if (!subdirWatchers.has(key)) {
+					const childStore = new DisposableStore();
+					const watcher = childStore.add(this._fileService.createWatcher(childDir, { recursive: false, excludes: [] }));
+					childStore.add(watcher.onDidChange(change => {
+						if (isRelevantPluginChange(childDir, change)) {
+							onChange();
+						}
+					}));
+					subdirWatchers.set(key, childStore);
+				}
+			}
+		};
+
+		store.add(this._workspaceContextService.onDidChangeWorkspaceFolders(() => void sync()));
+		store.add(directChanges(() => void sync()));
+		void sync();
 		return store;
 	}
 
